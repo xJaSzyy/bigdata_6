@@ -1,0 +1,71 @@
+apiVersion: flink.apache.org/v1beta1
+kind: FlinkDeployment
+metadata:
+  name: taxi-trip-enrichment
+  namespace: bigdata-prod
+spec:
+  image: flink:1.15.2
+  flinkVersion: v1_15
+  flinkConfiguration:
+    taskmanager.numberOfTaskSlots: "4"
+    state.backend: rocksdb
+    state.backend.incremental: "true"
+    state.checkpoints.dir: s3://taxi-lake/flink/checkpoints
+    state.savepoints.dir: s3://taxi-lake/flink/savepoints
+    execution.checkpointing.interval: 60s
+    execution.checkpointing.mode: EXACTLY_ONCE
+    metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+    metrics.reporter.prom.port: "9249"
+    kubernetes.jobmanager.replicas: "1"
+  serviceAccount: flink
+  jobManager:
+    resource:
+      memory: "4096m"
+      cpu: 2
+    replicas: 1
+    podTemplate:
+      spec:
+        nodeSelector:
+          lifecycle: on-demand
+        tolerations:
+          - key: "on-demand"
+            operator: "Equal"
+            value: "true"
+            effect: "NoSchedule"
+  taskManager:
+    resource:
+      memory: "8192m"
+      cpu: 4
+    replicas: 4
+    podTemplate:
+      spec:
+        nodeSelector:
+          lifecycle: spot
+        tolerations:
+          - key: "spot"
+            operator: "Equal"
+            value: "true"
+            effect: "NoSchedule"
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: ["flink"]
+                topologyKey: "kubernetes.io/hostname"
+  job:
+    jarURI: local:///opt/flink/usrlib/taxi-enrichment.jar
+    entryClass: com.taxi.streaming.TripEnrichmentJob
+    parallelism: 8
+    upgradeMode: stateful
+    state: running
+    savepointPath: "s3://taxi-lake/flink/savepoints/savepoint-1f2a3b4c"
+    args:
+      - "--kafka-bootstrap"
+      - "kafka.bigdata-prod.svc.cluster.local:9092"
+      - "--input-topic"
+      - "taxi-trips"
+      - "--output-topic"
+      - "taxi-trips-enriched"

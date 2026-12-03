@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forecast-api-canary
+  namespace: bigdata-prod
+  labels:
+    app: forecast-api
+    version: canary
+  annotations:
+    deployment.kubernetes.io/revision: "canary-1.5.0-rc1"
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: forecast-api
+      version: canary
+  template:
+    metadata:
+      labels:
+        app: forecast-api
+        version: canary
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: ml-server
+          image: registry.local/bigdata/ml-server:1.5.0-rc1
+          ports:
+            - containerPort: 8000
+          env:
+            - name: MODEL_VERSION
+              value: "1.5.0-rc1"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            periodSeconds: 10

@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forecast-api-stable
+  namespace: bigdata-prod
+  labels:
+    app: forecast-api
+    version: stable
+spec:
+  replicas: 19
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 2
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: forecast-api
+      version: stable
+  template:
+    metadata:
+      labels:
+        app: forecast-api
+        version: stable
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: ml-server
+          image: registry.local/bigdata/ml-server:1.4.0
+          ports:
+            - containerPort: 8000
+          env:
+            - name: MODEL_VERSION
+              value: "1.4.0"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: forecast-api
+  namespace: bigdata-prod
+spec:
+  selector:
+    app: forecast-api
+  ports:
+    - port: 8000
+      targetPort: 8000

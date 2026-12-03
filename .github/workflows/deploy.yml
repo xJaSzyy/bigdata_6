@@ -1,0 +1,142 @@
+name: Safe Deployment
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy"
+        required: true
+        default: "1.5.0-rc1"
+      canary_percent:
+        description: "Canary traffic percentage"
+        required: true
+        default: "5"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_TAG: ${{ github.event.inputs.image_tag || github.ref_name }}
+  NAMESPACE: bigdata-prod
+
+jobs:
+  deploy-staging:
+    name: Deploy canary to staging
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > ~/.kube/config
+
+      - name: Apply stable baseline
+        run: |
+          kubectl apply -n staging -f cicd/k8s/forecast-api-stable.yaml
+          kubectl rollout status deployment/forecast-api-stable -n staging --timeout=180s
+
+      - name: Deploy canary (5% of replicas)
+        run: |
+          kubectl apply -n staging -f cicd/k8s/forecast-api-canary.yaml
+          kubectl rollout status deployment/forecast-api-canary -n staging --timeout=180s
+          kubectl get pods -n staging -l app=forecast-api -o wide
+
+  smoke-tests:
+    name: Smoke tests against staging
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Run smoke tests
+        run: |
+          python cicd/smoke_test.py \
+            --endpoint "${{ secrets.STAGING_ENDPOINT }}" \
+            --expected-version "${{ env.IMAGE_TAG }}"
+
+  canary-analysis:
+    name: Canary metrics gate (1h observation)
+    needs: smoke-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - name: Compare canary vs baseline
+        run: |
+          python cicd/check_metrics.py \
+            --prometheus-url "${{ secrets.PROMETHEUS_URL }}" \
+            --threshold 0.95 \
+            --window 1h \
+            --max-p95-ms 100 \
+            --max-drift 0.20 \
+            --max-cost-per-job 0.50
+
+  promote:
+    name: Promote canary to 100%
+    needs: canary-analysis
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG_PRODUCTION }}" | base64 -d > ~/.kube/config
+
+      - name: Promote
+        run: |
+          kubectl set image deployment/forecast-api-stable \
+            ml-server=registry.local/bigdata/ml-server:${{ env.IMAGE_TAG }} \
+            -n "${{ env.NAMESPACE }}"
+          kubectl rollout status deployment/forecast-api-stable \
+            -n "${{ env.NAMESPACE }}" --timeout=600s
+          kubectl delete -f cicd/k8s/forecast-api-canary.yaml -n "${{ env.NAMESPACE }}" --ignore-not-found
+
+      - name: Record deployment in MLflow
+        run: |
+          python - <<'PY'
+          import mlflow
+          mlflow.set_tracking_uri("http://mlflow.bigdata-prod.svc.cluster.local:5000")
+          with mlflow.start_run(run_name="deploy-${{ env.IMAGE_TAG }}"):
+              mlflow.log_param("image_tag", "${{ env.IMAGE_TAG }}")
+              mlflow.log_metric("canary_error_budget", 0.95)
+              mlflow.log_metric("cost_per_job_usd", 0.3893)
+          PY
+
+  rollback:
+    name: Automatic rollback
+    needs: [deploy-staging, smoke-tests, canary-analysis]
+    if: failure()
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG_PRODUCTION }}" | base64 -d > ~/.kube/config
+
+      - name: Roll back to last known good
+        run: |
+          kubectl apply -n "${{ env.NAMESPACE }}" -f cicd/k8s/forecast-api-rollback.yaml
+          kubectl rollout status deployment/forecast-api-stable \
+            -n "${{ env.NAMESPACE }}" --timeout=300s
+          kubectl delete -f cicd/k8s/forecast-api-canary.yaml \
+            -n "${{ env.NAMESPACE }}" --ignore-not-found
+
+      - name: Notify
+        run: |
+          echo "::error::Canary failed; rolled back to the previous stable image."

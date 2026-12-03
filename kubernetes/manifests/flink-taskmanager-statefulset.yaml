@@ -1,0 +1,106 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: flink-taskmanager
+  namespace: bigdata-prod
+  labels:
+    app: flink
+    component: taskmanager
+spec:
+  clusterIP: None
+  selector:
+    app: flink
+    component: taskmanager
+  ports:
+    - name: data
+      port: 6121
+    - name: metrics
+      port: 9249
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: flink-taskmanager
+  namespace: bigdata-prod
+spec:
+  serviceName: flink-taskmanager
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: flink
+      component: taskmanager
+  template:
+    metadata:
+      labels:
+        app: flink
+        component: taskmanager
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9249"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 9999
+        fsGroup: 9999
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: ["flink"]
+              topologyKey: "kubernetes.io/hostname"
+      nodeSelector:
+        lifecycle: spot
+      tolerations:
+        - key: "spot"
+          operator: "Equal"
+          value: "true"
+          effect: "NoSchedule"
+      containers:
+        - name: taskmanager
+          image: flink:1.15.2
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/flink/bin/taskmanager.sh"]
+          args: ["start-foreground"]
+          env:
+            - name: FLINK_PROPERTIES
+              value: |
+                jobmanager.rpc.address: taxi-trip-enrichment-jobmanager
+                taskmanager.numberOfTaskSlots: 4
+                taskmanager.memory.process.size: 8192m
+                state.backend: rocksdb
+                state.backend.incremental: true
+                state.checkpoints.dir: s3://taxi-lake/flink/checkpoints
+                metrics.reporter.prom.port: 9249
+          resources:
+            requests:
+              cpu: "3"
+              memory: "8Gi"
+            limits:
+              cpu: "4"
+              memory: "10Gi"
+          ports:
+            - containerPort: 6121
+            - containerPort: 9249
+          livenessProbe:
+            tcpSocket:
+              port: 6121
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          volumeMounts:
+            - name: flink-storage
+              mountPath: /opt/flink/state
+            - name: flink-storage
+              mountPath: /opt/flink/checkpoints
+  volumeClaimTemplates:
+    - metadata:
+        name: flink-storage
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: "ssd"
+        resources:
+          requests:
+            storage: 100Gi

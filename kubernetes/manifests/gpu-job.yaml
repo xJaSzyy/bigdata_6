@@ -1,0 +1,64 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spark-gpu-batch
+  namespace: bigdata-prod
+  labels:
+    app: spark-gpu-batch
+    cost-center: ml-research
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: spark-gpu-batch
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4040"
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: spark
+      nodeSelector:
+        accelerator: nvidia-gpu
+      tolerations:
+        - key: "nvidia.com/gpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+      containers:
+        - name: spark-gpu
+          image: apache/spark:v3.3.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "spark-submit"
+            - "--conf"
+            - "spark.plugins=com.nvidia.spark.SQLPlugin"
+            - "--conf"
+            - "spark.task.resource.gpu.amount=0.25"
+            - "--conf"
+            - "spark.executor.resource.gpu.amount=1"
+            - "--conf"
+            - "spark.executor.cores=4"
+            - "--conf"
+            - "spark.executor.memory=16g"
+            - "--conf"
+            - "spark.dynamicAllocation.enabled=true"
+            - "--conf"
+            - "spark.dynamicAllocation.maxExecutors=8"
+            - "local:///opt/spark/work-dir/gpu_demand_scoring.py"
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+              cpu: "4"
+              memory: "16Gi"
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: spark-work-dir
+              mountPath: /opt/spark/work-dir
+      volumes:
+        - name: spark-work-dir
+          configMap:
+            name: gpu-scoring-script

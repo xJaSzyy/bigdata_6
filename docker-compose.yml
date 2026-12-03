@@ -1,0 +1,346 @@
+version: "3.9"
+
+name: devops-lab6
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  kafka:
+    build:
+      context: .
+      dockerfile: docker/kafka/Dockerfile
+    image: devops-lab6/kafka:3.7.0
+    hostname: kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_NUM_PARTITIONS: "12"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_MIN_INSYNC_REPLICAS: "1"
+      KAFKA_LOG_RETENTION_HOURS: "24"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_HEAP_OPTS: "-Xms1g -Xmx2g"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 45s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 3G
+    logging: *default-logging
+
+  kafka-init:
+    image: apache/kafka:3.7.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists --topic taxi-trips \
+          --partitions 12 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists --topic taxi-trips-enriched \
+          --partitions 12 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists --topic model-drift-events \
+          --partitions 3 --replication-factor 1
+    logging: *default-logging
+
+  redis-feature-store:
+    build:
+      context: .
+      dockerfile: docker/redis/Dockerfile
+    image: devops-lab6/redis-feature-store:7.2
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 640M
+    logging: *default-logging
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.58.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: "redis://redis-feature-store:6379"
+    ports:
+      - "9121:9121"
+    depends_on:
+      redis-feature-store:
+        condition: service_healthy
+    logging: *default-logging
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.7.0
+    restart: unless-stopped
+    command: ["--kafka.server=kafka:9092"]
+    ports:
+      - "9308:9308"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    logging: *default-logging
+
+  spark-master:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: devops-lab6/spark:3.3.0-opt
+    hostname: spark-master
+    restart: unless-stopped
+    command:
+      - "/opt/spark/bin/spark-class"
+      - "org.apache.spark.deploy.master.Master"
+      - "--host"
+      - "spark-master"
+      - "--port"
+      - "7077"
+      - "--webui-port"
+      - "8080"
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_DRIVER_MEMORY: 2g
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/8080'"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 4G
+    logging: *default-logging
+
+  spark-worker:
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    image: devops-lab6/spark:3.3.0-opt
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    command:
+      - "/opt/spark/bin/spark-class"
+      - "org.apache.spark.deploy.worker.Worker"
+      - "spark://spark-master:7077"
+      - "--webui-port"
+      - "8081"
+      - "--cores"
+      - "8"
+      - "--memory"
+      - "16g"
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: "8"
+      SPARK_WORKER_MEMORY: 16g
+      SPARK_EXECUTOR_MEMORY: 16g
+      SPARK_EXECUTOR_MEMORY_OVERHEAD: 8g
+      JAVA_OPTS: "-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+UseG1GC"
+    ports:
+      - "8081:8081"
+    deploy:
+      resources:
+        limits:
+          cpus: "8"
+          memory: 24G
+        reservations:
+          cpus: "7"
+          memory: 22G
+    logging: *default-logging
+
+  ml-server:
+    build:
+      context: .
+      dockerfile: docker/ml_server/Dockerfile
+    image: devops-lab6/ml-server:1.4.0
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_URL: "redis://redis-feature-store:6379/0"
+      MODEL_VERSION: "1.4.0"
+      DATA_DRIFT_SCORE: "0.073"
+      LOG_LEVEL: "info"
+    depends_on:
+      redis-feature-store:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 2G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+    logging: *default-logging
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/rules/alerts.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - ml-server
+      - node-exporter
+      - redis-exporter
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 2G
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./monitoring/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:10.4.6
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: lab6admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/infrastructure.json
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1G
+    logging: *default-logging
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.1
+    restart: unless-stopped
+    command:
+      - "--path.rootfs=/host"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+    pid: host
+    ports:
+      - "9100:9100"
+    volumes:
+      - /:/host:ro,rslave
+    logging: *default-logging
+
+  load-generator:
+    build:
+      context: .
+      dockerfile: load_generator/Dockerfile
+    image: devops-lab6/load-generator:1.0
+    restart: unless-stopped
+    environment:
+      MODE: "${MODE:-normal}"
+      RATE: "${RATE:-50}"
+      DURATION: "${DURATION:-0}"
+      TARGET_URL: "http://ml-server:8000"
+      KAFKA_BROKER: "kafka:9092"
+      KAFKA_TOPIC: "taxi-trips"
+      WORKERS: "${WORKERS:-16}"
+    ports:
+      - "9101:9101"
+    depends_on:
+      ml-server:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1G
+    logging: *default-logging
+
+  k8s-bootstrap:
+    build:
+      context: .
+      dockerfile: docker/kind-bootstrap/Dockerfile
+    image: devops-lab6/kind-bootstrap:1.0
+    restart: unless-stopped
+    environment:
+      CLUSTER_NAME: "${CLUSTER_NAME:-lab6}"
+      K8S_ENABLED: "${K8S_ENABLED:-true}"
+      WORKSPACE: /workspace
+    ports:
+      - "8001:8001"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./:/workspace:ro
+      - kubeconfig:/root/.kube
+    logging: *default-logging
+
+volumes:
+  kafka-data:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
+  kubeconfig:

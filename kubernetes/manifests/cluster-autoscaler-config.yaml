@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-autoscaler-config
+  namespace: kube-system
+data:
+  config: |
+    scaleDownUnneededTime: 30m
+    scaleDownDelayAfterAdd: 15m
+    scaleDownDelayAfterDelete: 5m
+    scaleDownUtilizationThreshold: 0.5
+    skipNodesWithLocalStorage: true
+    skipNodesWithSystemPods: true
+    maxNodeProvisionTime: 15m
+    balanceSimilarNodeGroups: true
+    expendablePodsPriorityCutoff: -10

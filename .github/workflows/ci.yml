@@ -1,0 +1,210 @@
+name: Data Pipeline CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  PYTHON_VERSION: "3.11"
+  REGISTRY: ghcr.io
+
+jobs:
+  data-validation:
+    name: Data validation (Great Expectations)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install validation dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy great_expectations==0.18.12
+
+      - name: Run data validation
+        run: |
+          mkdir -p reports
+          python cicd/data_validation.py \
+            --input test_data/taxi_sample.csv \
+            --output reports/data_validation.json
+
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-validation-report
+          path: reports/data_validation.json
+
+  tests:
+    name: Unit, cost and SLA checks
+    needs: data-validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run automatic requirement checks
+        run: |
+          mkdir -p reports
+          python tests/check_requirements.py | tee reports/metrics.txt
+
+      - name: Run pytest suite
+        run: pytest tests/ -v --junitxml=reports/junit.xml
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: |
+            reports/metrics.txt
+            reports/junit.xml
+
+  manifests:
+    name: Kubernetes manifest validation
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create ephemeral kind cluster
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: lab-ci
+          node_image: kindest/node:v1.27.3
+
+      - name: Install operators and CRDs
+        run: |
+          kubectl apply -f kubernetes/spark-operator/spark-operator.yaml
+          kubectl apply -f kubernetes/flink-operator/flink-operator.yaml
+          kubectl wait --for=condition=Established \
+            crd/sparkapplications.sparkoperator.k8s.io \
+            crd/flinkdeployments.flink.apache.org --timeout=120s
+
+      - name: Validate GPU profile
+        run: |
+          kubectl apply --dry-run=client -f kubernetes/manifests/gpu-job.yaml
+          grep -q 'spark.plugins=com.nvidia.spark.SQLPlugin' kubernetes/manifests/gpu-job.yaml
+          grep -q 'spark.task.resource.gpu.amount=0.25' kubernetes/manifests/gpu-job.yaml
+
+      - name: Validate platform manifests
+        run: |
+          kubectl apply --dry-run=client -f kubernetes/manifests/namespace.yaml
+          kubectl apply --dry-run=client -f kubernetes/manifests/storageclass.yaml
+          kubectl apply --dry-run=client -f kubernetes/manifests/spark-app.yaml
+          kubectl apply --dry-run=client -f kubernetes/manifests/flink-app.yaml
+          kubectl apply --dry-run=client -f kubernetes/manifests/flink-taskmanager-statefulset.yaml
+
+  build:
+    name: Build and scan images
+    needs: manifests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ml-server
+            dockerfile: docker/ml_server/Dockerfile
+          - name: load-generator
+            dockerfile: load_generator/Dockerfile
+          - name: redis-feature-store
+            dockerfile: docker/redis/Dockerfile
+          - name: kafka
+            dockerfile: docker/kafka/Dockerfile
+          - name: spark
+            dockerfile: docker/spark/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.name }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          load: true
+          tags: taxi/${{ matrix.name }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: taxi/${{ matrix.name }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Login to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          docker tag taxi/${{ matrix.name }}:${{ github.sha }} \
+            ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.name }}:${{ github.sha }}
+          docker push ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.name }}:${{ github.sha }}
+
+  integration:
+    name: Compose integration smoke test
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start the data stack
+        run: |
+          docker compose build ml-server redis-feature-store kafka
+          docker compose up -d redis-feature-store kafka ml-server --scale k8s-bootstrap=0
+
+      - name: Wait for ML API
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8000/healthz; then exit 0; fi
+            sleep 5
+          done
+          docker compose logs ml-server
+          exit 1
+
+      - name: Run smoke test
+        run: python cicd/smoke_test.py --endpoint http://localhost:8000
+
+      - name: Run 60s load test
+        run: |
+          docker compose run --rm -e MODE=normal -e RATE=50 -e DURATION=60 load-generator
+
+      - name: Collect metrics
+        run: |
+          python tests/metrics.py | tee reports/metrics.txt
+          curl -fsS http://localhost:8000/metrics | head -50
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans

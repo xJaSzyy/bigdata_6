@@ -1,0 +1,11 @@
+[core]
+    remote = s3remote
+    autostage = true
+
+['remote "s3remote"']
+    url = s3://taxi-lake/dvc
+    region = us-east-1
+    version_aware = true
+
+['remote "localcache"']
+    url = /var/cache/dvc/taxi

@@ -1,0 +1,14 @@
+stages:
+  validate:
+    cmd: python cicd/data_validation.py --input data/raw/taxi_sample.csv --output reports/data_validation.json
+    deps:
+      - data/raw/taxi_sample.csv
+      - cicd/data_validation.py
+    outs:
+      - reports/data_validation.json
+  train:
+    cmd: python ml_server/train.py --output models/demand_model.joblib
+    deps:
+      - ml_server/train.py
+    outs:
+      - models/demand_model.joblib

@@ -1,0 +1,133 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bigdata-prod
+  labels:
+    name: bigdata-prod
+    cost-center: data-engineering
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: bigdata-quota
+  namespace: bigdata-prod
+spec:
+  hard:
+    requests.cpu: "400"
+    requests.memory: 1200Gi
+    limits.cpu: "500"
+    limits.memory: 1500Gi
+    persistentvolumeclaims: "20"
+    requests.storage: 5Ti
+    count/pods: "300"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: bigdata-limits
+  namespace: bigdata-prod
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "2"
+        memory: 4Gi
+      defaultRequest:
+        cpu: 500m
+        memory: 1Gi
+      max:
+        cpu: "16"
+        memory: 64Gi
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: bigdata-critical
+value: 1000000
+globalDefault: false
+description: "Drivers, API and streaming job managers that must survive spot reclamation."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: bigdata-batch
+value: 10000
+globalDefault: false
+description: "Batch executors; preemptible when spot capacity is reclaimed."
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark
+  namespace: bigdata-prod
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: flink
+  namespace: bigdata-prod
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spark-role
+  namespace: bigdata-prod
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "secrets"]
+    verbs: ["create", "get", "list", "watch", "delete", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spark-role-binding
+  namespace: bigdata-prod
+subjects:
+  - kind: ServiceAccount
+    name: spark
+    namespace: bigdata-prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spark-role
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flink-role-binding
+  namespace: bigdata-prod
+subjects:
+  - kind: ServiceAccount
+    name: flink
+    namespace: bigdata-prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spark-role
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ml-server-pdb
+  namespace: bigdata-prod
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: ml-server
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: flink-jobmanager-pdb
+  namespace: bigdata-prod
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: flink
+      component: jobmanager

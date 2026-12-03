@@ -1,0 +1,116 @@
+apiVersion: sparkoperator.k8s.io/v1beta2
+kind: SparkApplication
+metadata:
+  name: taxi-demand-forecast
+  namespace: bigdata-prod
+  labels:
+    app.kubernetes.io/name: taxi-demand-forecast
+    app.kubernetes.io/part-of: taxi-platform
+    cost-center: data-engineering
+spec:
+  type: Python
+  mode: cluster
+  image: devops-lab6/spark:3.3.0-opt
+  imagePullPolicy: IfNotPresent
+  mainApplicationFile: local:///opt/spark/work-dir/demand_forecast.py
+  arguments:
+    - "--input"
+    - "s3a://taxi-lake/raw/trips/"
+    - "--output"
+    - "s3a://taxi-lake/gold/demand_forecast/"
+    - "--target-date"
+    - "{{ ds }}"
+  sparkVersion: "3.3.0"
+  restartPolicy:
+    type: OnFailure
+    onFailureRetries: 3
+    onFailureRetryInterval: 30
+    onSubmissionFailureRetries: 5
+    onSubmissionFailureRetryInterval: 20
+  timeToLiveSeconds: 3600
+  sparkConf:
+    "spark.kubernetes.driver.pod.name": "taxi-forecast-driver"
+    "spark.kubernetes.executor.limit.cores": "8"
+    "spark.kubernetes.executor.request.cores": "7"
+    "spark.kubernetes.authenticate.driver.serviceAccountName": "spark"
+    "spark.executor.instances": "20"
+    "spark.executor.cores": "8"
+    "spark.executor.memory": "24g"
+    "spark.executor.memoryOverhead": "8g"
+    "spark.driver.memory": "8g"
+    "spark.driver.cores": "2"
+    "spark.memory.fraction": "0.6"
+    "spark.memory.storageFraction": "0.5"
+    "spark.sql.shuffle.partitions": "1000"
+    "spark.sql.adaptive.enabled": "true"
+    "spark.sql.adaptive.coalescePartitions.enabled": "true"
+    "spark.dynamicAllocation.enabled": "true"
+    "spark.dynamicAllocation.minExecutors": "5"
+    "spark.dynamicAllocation.maxExecutors": "100"
+    "spark.dynamicAllocation.initialExecutors": "10"
+    "spark.dynamicAllocation.executorIdleTimeout": "120s"
+    "spark.dynamicAllocation.shuffleTracking.enabled": "true"
+    "spark.shuffle.service.enabled": "true"
+    "spark.eventLog.enabled": "true"
+    "spark.eventLog.dir": "s3a://taxi-lake/spark-events"
+    "spark.metrics.conf": "/opt/spark/conf/metrics.properties"
+    "spark.ui.prometheus.enabled": "true"
+    "spark.kubernetes.executor.label.cost-center": "data-engineering"
+  driver:
+    cores: 2
+    coreLimit: "2"
+    memory: 8g
+    serviceAccount: spark
+    labels:
+      app: taxi-demand-forecast
+      spark-role: driver
+    nodeSelector:
+      node.kubernetes.io/instance-type: m5.xlarge
+      lifecycle: on-demand
+    tolerations:
+      - key: "on-demand"
+        operator: "Equal"
+        value: "true"
+        effect: "NoSchedule"
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: topology.kubernetes.io/zone
+                  operator: In
+                  values: ["us-east-1a", "us-east-1b"]
+  executor:
+    cores: 8
+    coreLimit: "8"
+    instances: 20
+    memory: 24g
+    memoryOverhead: 8g
+    labels:
+      app: taxi-demand-forecast
+      spark-role: executor
+    nodeSelector:
+      node.kubernetes.io/instance-type: m5.2xlarge
+      lifecycle: spot
+    tolerations:
+      - key: "spot"
+        operator: "Equal"
+        value: "true"
+        effect: "NoSchedule"
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchExpressions:
+                - key: spark-role
+                  operator: In
+                  values: ["executor"]
+            topologyKey: "kubernetes.io/hostname"
+      nodeAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+                - key: topology.kubernetes.io/zone
+                  operator: In
+                  values: ["us-east-1a", "us-east-1b"]

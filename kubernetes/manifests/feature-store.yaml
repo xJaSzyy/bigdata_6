@@ -1,0 +1,113 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-feature-store-config
+  namespace: bigdata-prod
+data:
+  redis.conf: |
+    bind 0.0.0.0
+    protected-mode no
+    port 6379
+    maxmemory 8gb
+    maxmemory-policy allkeys-lru
+    appendonly yes
+    appendfsync everysec
+    save ""
+    tcp-keepalive 300
+    latency-monitor-threshold 100
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: feature-store
+  namespace: bigdata-prod
+  labels:
+    app: redis-feature-store
+spec:
+  clusterIP: None
+  selector:
+    app: redis-feature-store
+  ports:
+    - name: redis
+      port: 6379
+    - name: metrics
+      port: 9121
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-feature-store
+  namespace: bigdata-prod
+spec:
+  serviceName: feature-store
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: redis-feature-store
+  template:
+    metadata:
+      labels:
+        app: redis-feature-store
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        fsGroup: 999
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: ["redis-feature-store"]
+              topologyKey: "kubernetes.io/hostname"
+      containers:
+        - name: redis
+          image: devops-lab6/redis-feature-store:7.2
+          command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+          ports:
+            - containerPort: 6379
+          resources:
+            requests:
+              cpu: 500m
+              memory: 8Gi
+            limits:
+              cpu: "2"
+              memory: 10Gi
+          volumeMounts:
+            - name: redis-config
+              mountPath: /usr/local/etc/redis
+            - name: redis-data
+              mountPath: /data
+        - name: redis-exporter
+          image: oliver006/redis_exporter:v1.58.0
+          env:
+            - name: REDIS_ADDR
+              value: redis://localhost:6379
+          ports:
+            - containerPort: 9121
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+      volumes:
+        - name: redis-config
+          configMap:
+            name: redis-feature-store-config
+  volumeClaimTemplates:
+    - metadata:
+        name: redis-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: "ssd"
+        resources:
+          requests:
+            storage: 50Gi

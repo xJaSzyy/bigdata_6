@@ -1,0 +1,5 @@
+outs:
+- md5: 54422466b054a96606df181ad9321027
+  size: 34790
+  hash: md5
+  path: taxi_sample.csv

@@ -1,0 +1,174 @@
+groups:
+  - name: spark
+    rules:
+      - alert: HighShuffleSpill
+        expr: spark_shuffle_spill_memory > 1000000000
+        for: 10m
+        labels:
+          severity: warning
+          team: data-platform
+        annotations:
+          summary: "Высокий spill в Spark shuffle"
+          description: "Spill превысил 1 ГБ в течение 10 минут (job={{ $labels.job }}, app={{ $labels.app }})."
+          runbook: "https://wiki.taxi.local/runbooks/spark-shuffle-spill"
+
+      - alert: SparkExecutorLossRate
+        expr: increase(spark_executor_lost_total[15m]) > 5
+        for: 5m
+        labels:
+          severity: warning
+          team: data-platform
+        annotations:
+          summary: "Массовая потеря Spark-executor'ов (spot reclamation)"
+          description: "Потеряно более 5 executor'ов за 15 минут. Проверьте spot-прерывания и blacklist настройки."
+
+      - alert: SparkJobFailed
+        expr: spark_application_failed == 1
+        for: 1m
+        labels:
+          severity: critical
+          team: data-platform
+        annotations:
+          summary: "SparkApplication завершился с ошибкой"
+          description: "Приложение {{ $labels.app }} упало. Запущен автоматический retry, проверьте event log."
+
+  - name: ml-serving
+    rules:
+      - alert: HighInferenceLatency
+        expr: histogram_quantile(0.95, sum(rate(ml_server_request_latency_seconds_bucket{endpoint="/predict"}[5m])) by (le)) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: ml-platform
+        annotations:
+          summary: "p95 инференса выше 100 мс"
+          description: "p95={{ $value | humanizeDuration }}. Проверьте HPA, feature store и размер батча."
+
+      - alert: MLServerDown
+        expr: up{job="ml-server"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: ml-platform
+        annotations:
+          summary: "ML inference API недоступен"
+          description: "Ни один экземпляр ml-server не скрейпится. SLA 99% под угрозой."
+
+      - alert: SLAErrorBudgetBurn
+        expr: |
+          (1 - (
+            sum(rate(ml_server_requests_total{status=~"5.."}[1h]))
+            /
+            sum(rate(ml_server_requests_total[1h]))
+          )) < 0.99
+        for: 10m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Сгорание error budget SLA 99%"
+          description: "Доступность за час ниже 99%. Включите runbook SLA burn-rate."
+
+      - alert: HighCPU
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 15m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "CPU узла выше 85%"
+          description: "Узел {{ $labels.instance }} загружен. Cluster Autoscaler должен добавить spot-узел."
+
+      - alert: NodeDown
+        expr: up{job="kubernetes-nodes"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          team: sre
+        annotations:
+          summary: "Узел Kubernetes недоступен"
+          description: "Node exporter {{ $labels.instance }} не отвечает более 5 минут."
+
+  - name: data-quality
+    rules:
+      - alert: HighDataDrift
+        expr: data_drift_score > 0.2
+        for: 5m
+        labels:
+          severity: critical
+          team: data-quality
+        annotations:
+          summary: "Высокий data drift"
+          description: "Data drift score {{ $value }} > 0.2. Остановите автопромоут модели и запустите переобучение."
+
+      - alert: SchemaComplianceViolation
+        expr: increase(schema_violations_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          team: data-quality
+        annotations:
+          summary: "Нарушение схемы входных данных"
+          description: "Great Expectations зафиксировал {{ $value }} нарушений схемы taxi-trips."
+
+      - alert: ForecastDeadlineMissed
+        expr: (time() - forecast_last_success_timestamp_seconds) > 21600
+        for: 5m
+        labels:
+          severity: critical
+          team: data-platform
+        annotations:
+          summary: "Ежедневный прогноз не готов к 06:00"
+          description: "Последний успешный прогноз старше 6 часов. Проверьте SparkApplication taxi-demand-forecast."
+
+      - alert: DataFreshness
+        expr: (time() - max(taxi_trips_last_ingest_timestamp_seconds)) > 300
+        for: 5m
+        labels:
+          severity: warning
+          team: data-platform
+        annotations:
+          summary: "Поток taxi-trips не обновлялся 5 минут"
+          description: "Проверьте Kafka lag, Flink checkpoint и spot-прерывания."
+
+  - name: cost
+    rules:
+      - alert: CostBudgetExceeded
+        expr: cost_per_job_usd > 0.5
+        for: 30m
+        labels:
+          severity: warning
+          team: finops
+        annotations:
+          summary: "Cost per job выше $0.50"
+          description: "Текущая стоимость {{ $value }}$ за job. Проверьте dynamic allocation и right-sizing."
+
+      - alert: MonthlyBudgetBurn
+        expr: (monthly_cost_usd / monthly_budget_usd) > 0.9
+        for: 1h
+        labels:
+          severity: warning
+          team: finops
+        annotations:
+          summary: "Израсходовано >90% месячного бюджета"
+          description: "Прогноз перерасхода. Уменьшите maxExecutors или долю on-demand."
+
+      - alert: SpotInterruptionRate
+        expr: increase(spot_interruption_total[1h]) > 3
+        for: 10m
+        labels:
+          severity: warning
+          team: sre
+        annotations:
+          summary: "Рост spot-прерываний"
+          description: "Более 3 прерываний за час. Driver остаётся on-demand, проверьте checkpointing."
+
+      - alert: KafkaConsumerLag
+        expr: kafka_consumergroup_lag{consumergroup="spark-taxi-group"} > 1000
+        for: 10m
+        labels:
+          severity: warning
+          team: data-platform
+        annotations:
+          summary: "Kafka consumer lag > 1000"
+          description: "KEDA должна масштабировать consumer. Lag={{ $value }}."
